@@ -347,3 +347,48 @@ class TestPersistModelRecordAndJson:
         target_file = tmp_path / "clean_model.json"
         assert target_file.read_text(encoding="utf-8") == '{"layers": [1]}\n'
         assert list(tmp_path.glob("*.json.tmp")) == []
+
+    def test_commit_failure_after_replace_removes_model_json_before_rollback(self, mock_db, tmp_path):
+        """If commit fails after os.replace, remove target JSON before releasing DB transaction lock."""
+        model = MagicMock(spec=ModelBasic)
+        model.id = 7
+        target_file = tmp_path / "commit_fail.json"
+        mock_db.commit.side_effect = IntegrityError("COMMIT", {}, Exception("commit failed"))
+
+        call_order = []
+        mock_db.rollback.side_effect = lambda: call_order.append("rollback")
+
+        def _track_remove(path):
+            call_order.append(("remove", str(path)))
+
+        with (
+            patch("app.services.deep_learning.MODEL_GENERATION_LOCATION", str(tmp_path)),
+            patch("app.services.deep_learning.MODEL_GENERATION_TYPE", ".json"),
+            patch("app.services.deep_learning.os.remove", side_effect=_track_remove),
+        ):
+            err = _persist_model_record_and_json(mock_db, model, [], "commit_fail", {"layers": [1]})
+
+        assert err is not None
+        assert err[1] == 400
+        assert call_order == [("remove", str(target_file)), "rollback"]
+
+    def test_generic_exception_on_flush_returns_500_and_cleans_temp_file(self, mock_db, tmp_path):
+        """Unexpected errors return 500, roll back, remove temp file, and preserve existing JSON."""
+        existing_file = tmp_path / "err_model.json"
+        existing_file.write_text('{"owner": "existing"}\n', encoding="utf-8")
+        model = MagicMock(spec=ModelBasic)
+        model.id = 9
+        mock_db.flush.side_effect = RuntimeError("db connection lost")
+
+        with (
+            patch("app.services.deep_learning.MODEL_GENERATION_LOCATION", str(tmp_path)),
+            patch("app.services.deep_learning.MODEL_GENERATION_TYPE", ".json"),
+        ):
+            err = _persist_model_record_and_json(mock_db, model, [], "err_model", {"owner": "new"})
+
+        assert err is not None
+        assert err[1] == 500
+        assert err[0]["success"] is False
+        mock_db.rollback.assert_called_once()
+        assert existing_file.read_text(encoding="utf-8") == '{"owner": "existing"}\n'
+        assert list(tmp_path.glob("*.json.tmp")) == []

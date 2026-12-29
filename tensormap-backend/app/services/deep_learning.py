@@ -200,26 +200,28 @@ def _persist_model_record_and_json(
             cfg.model_id = model.id
         db.add_all(configs)
         db.flush()
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, model_path)
         replaced = True
         db.commit()
     except IntegrityError as e:
-        db.rollback()
         cleanup_target = model_path if replaced else tmp_path
         if cleanup_target is not None:
             with contextlib.suppress(OSError):
                 os.remove(cleanup_target)
+        db.rollback()
         logger.exception("IntegrityError saving model: %s", str(e))
         for error in errors.err_msgs:
             if error in str(e):
                 return _resp(400, False, errors.err_msgs[error])
         return _resp(400, False, "Model saving failed. Please recheck the model configs")
     except Exception as e:
-        db.rollback()
         cleanup_target = model_path if replaced else tmp_path
         if cleanup_target is not None:
             with contextlib.suppress(OSError):
                 os.remove(cleanup_target)
+        db.rollback()
         logger.exception("Unexpected error saving model: %s", str(e))
         return _resp(500, False, "Model saving failed. Please try again.")
 
